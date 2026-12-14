@@ -1,0 +1,83 @@
+name: bigdatatrino
+
+services:
+  # ------------------------------------------------------------------
+  # Источник №1 (первые 5 файлов) и приёмник: звезда + витрины
+  # ------------------------------------------------------------------
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8
+    container_name: bdt_clickhouse
+    environment:
+      CLICKHOUSE_DB: petshop
+      CLICKHOUSE_USER: trino
+      CLICKHOUSE_PASSWORD: trino
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ports:
+      - "${CLICKHOUSE_HTTP_PORT:-8123}:8123"   # HTTP (JDBC, DBeaver)
+      - "${CLICKHOUSE_TCP_PORT:-9000}:9000"    # native protocol (clickhouse-client)
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    volumes:
+      - "./исходные данные:/data:ro"
+      - ./clickhouse/init:/docker-entrypoint-initdb.d:ro
+      - ./checks:/checks:ro
+      - chdata:/var/lib/clickhouse
+    working_dir: /checks
+    healthcheck:
+      # --host clickhouse: временный сервер на время init-скриптов слушает только localhost,
+      # поэтому healthy наступает лишь после загрузки всех 5 000 строк
+      test: ["CMD-SHELL", "clickhouse-client --host clickhouse -u trino --password trino -q 'SELECT count() FROM petshop.mock_data' | grep -qx 5000"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    networks: [lab]
+
+  # ------------------------------------------------------------------
+  # Источник №2 (следующие 5 файлов)
+  # ------------------------------------------------------------------
+  postgres:
+    image: postgres:16
+    container_name: bdt_postgres
+    environment:
+      POSTGRES_DB: petshop
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - "./исходные данные:/data:ro"
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+      - ./checks:/checks:ro
+      - pgdata:/var/lib/postgresql/data
+    working_dir: /checks
+    healthcheck:
+      test: ["CMD-SHELL", "psql -h localhost -U postgres -d petshop -tAc 'SELECT count(*) FROM mock_data' | grep -qx 5000"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    networks: [lab]
+
+  # ------------------------------------------------------------------
+  # Trino: единственный узел (coordinator + worker), выполняет весь ETL
+  # ------------------------------------------------------------------
+  trino:
+    image: trinodb/trino:476
+    container_name: bdt_trino
+    ports:
+      - "${TRINO_PORT:-8080}:8080"             # Trino Web UI / JDBC
+    volumes:
+      - ./trino/catalog:/etc/trino/catalog:ro  # каталоги postgresql и clickhouse
+      - ./trino/lab:/opt/lab:ro                # SQL-скрипты ETL
+    working_dir: /opt/lab
+    depends_on:
+      clickhouse: { condition: service_healthy }
+      postgres: { condition: service_healthy }
+    networks: [lab]
+
+networks:
+  lab:
+    name: bdt_lab
+
+volumes:
+  chdata:
+  pgdata:
